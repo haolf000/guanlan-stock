@@ -1,0 +1,28 @@
+{
+  "name": "guanlan-stock",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build:web": "tsc --noEmit && vite build",
+    "build": "npm run build:web && bash scripts/build-mac.sh",
+    "test": "bash scripts/test-native.sh",
+    "test:ui": "node tests/ui.mjs",
+    "test:webkit": "bash scripts/test-webkit.sh",
+    "test:live": "bash scripts/test-native.sh --probe"
+  },
+  "dependencies": {
+    "lucide-react": "^0.468.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "playwright-core": "^1.49.1",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.5"
+  }
+}
