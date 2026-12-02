@@ -15,12 +15,18 @@ await page.addInitScript(() => {
   const date = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
   const timestamp = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 19).replace('T', ' ');
   const settings = { refreshSeconds: 15, moveThreshold: 3, notifications: false, autoAnalyze: false, apiBase: 'https://api.openai.com/v1', model: 'gpt-4.1-mini', menuSymbol: '' };
-  const state = { stocks: [], quotes: {}, indexes: [], settings, hasAPIKey: false, alerts: [], analyses: [], marketStatus: '已收盘', lastRefresh: timestamp, refreshing: false, dataDirectory: '/tmp/guanlan-ui-test/local.guanlan.stock', loginEnabled: false, notificationStatus: '尚未授权', version: '0.2.2', keyStatus: 'missing', keyStorage: null };
+  const state = { stocks: [], quotes: {}, indexes: [], settings, hasAPIKey: false, alerts: [], analyses: [], marketStatus: '已收盘', lastRefresh: timestamp, refreshing: false, dataDirectory: '/tmp/guanlan-ui-test/local.guanlan.stock', loginEnabled: false, notificationStatus: '尚未授权', version: '0.3.0', keyStatus: 'missing', keyStorage: null };
   const q = { symbol: 'sh600519', name: '贵州茅台', price: 1481.06, previousClose: 1465.5, open: 1464.33, high: 1486.43, low: 1450.10, change: 15.56, changePercent: 1.06, volume: 3856000, turnover: 5679880000, turnoverRate: .31, timestamp, fetchedAt: timestamp, source: '测试行情' };
   ['sh000001', 'sz399001', 'sz399006'].forEach((symbol, i) => { const quote = { ...q, symbol, name: ['上证指数', '深证成指', '创业板指'][i], price: [3653.22, 11001.46, 2469.09][i], changePercent: [-.58, -1.37, -2.88][i] }; state.quotes[symbol] = quote; state.indexes.push(quote); });
   const dimensions = [{id:'fundamentals',label:'基本面',status:'partial',summary:'测试财务指标已取得，缺少同业估值',evidence:['测试报告营收数据'],limitations:['未覆盖完整业务分析'],asOf:date},{id:'capital',label:'资金面',status:'partial',summary:'仅成交与流动性',evidence:[],limitations:['融资背景未接入'],asOf:timestamp},{id:'main_force',label:'主力动向',status:'unavailable',summary:'分钟资金暂不可用',evidence:[],limitations:['不得填成0'],asOf:null},{id:'news',label:'消息面',status:'available',summary:'测试消息已取得',evidence:[],limitations:[],asOf:timestamp},{id:'technicals',label:'技术面',status:'unavailable',summary:'日线暂不可用',evidence:[],limitations:[],asOf:null}];
   const advice = { dimensions, stance: '关注量价分歧', summary: '价格上涨，但资金统计显示净流出。观察后续持续性，并核实消息是否已被价格反映。', evidence: ['测试行情：当日收盘价 1481.06 元，涨幅 1.06%。', '测试资金：累计主力净流出 2.51 亿元。'], triggers: ['价格、量能或重要公告变化后重新评估', '行情过期时撤销判断'], risks: ['主力资金为成交分类估算，不能识别机构持仓'], limitations: ['本机规则未判读新闻语义'], sourceIDs: [] };
   const detail = { symbol: q.symbol, quote: q, seriesDate: date.replaceAll('-', ''), series: [1464.33, 1458.79, 1463.94, 1471.17, 1476.31, 1486.38, 1481.65, 1480.03, 1475.58, 1481.54, 1482.62, 1484.64, 1481.06].map((price, i) => ({ time: String(930 + i * 30).padStart(4, '0'), price, volume: i * 1000 })), candles: [], flows: [{ date, main: -251042000, small: -227370, medium: 251269376, large: -164583136, superLarge: -86458864, mainPercent: -4.42, source: '测试日资金', frequency: 'day' }], intradayFlows: [{ date, timestamp, main: -251042021, small: -227365, medium: 251269385, large: -164583139, superLarge: -86458882, source: '测试分钟资金', frequency: 'minute' }], news: [{ id: 'test-news', title: '贵州茅台：中期利润分配方案公告（界面测试）', summary: '仅用于界面验收', publishedAt: timestamp, source: '测试公告', url: 'https://data.eastmoney.com/notices/detail/600519/AN202611271832113728.html', kind: 'announcement' }, { id: 'test-xss', title: '<img src=x onerror="window.injected=true">', summary: '测试转义', publishedAt: timestamp, source: '测试', url: 'https://finance.eastmoney.com/a/202611303943209485.html', kind: 'news' }], issues: [], updatedAt: timestamp, rules: advice };
+  let pendingResearch;
+  window.__testJob = (status = 'failed') => {
+    const job = { id: 'test-job', symbol: q.symbol, createdAt: timestamp, status, position: structuredClone(state.stocks[0]), model: 'test-model', elapsed: 182, stages: [{id:'verify',label:'核对数据与持仓快照'}, ...dimensions.map(d => ({id:d.id,label:d.label+'分析'})), {id:'synthesis',label:'结合持仓汇总操作条件'}].map((s,i) => ({...s,status:i<3?'completed':i===3?(status==='running'?'running':'failed'):'pending',elapsed:i<3?10:0,sourceIDs:[],...(i>0&&i<3?{result:dimensions[i-1]}:{}),...(i===3&&status==='failed'?{error:'主力动向请求超时，已完成步骤保留'}:{})})) };
+    state.researchJobs = [job];
+    window.__nativeEvent?.({name:'state',payload:structuredClone(state)});
+  };
   window.__testCalls = [];
   window.__testExpireQuote = () => { state.quotes[q.symbol].timestamp = '2020-01-01 10:00:00'; window.__nativeEvent?.({ name: 'state', payload: structuredClone(state) }); };
   window.__testRestoreQuote = () => { state.quotes[q.symbol].timestamp = timestamp; window.__nativeEvent?.({ name: 'state', payload: structuredClone(state) }); };
@@ -35,7 +41,20 @@ await page.addInitScript(() => {
     if (action === 'getDetail') result = detail;
     if (action === 'savePosition') { Object.assign(state.stocks[0], payload); state.stocks[0].positionConfirmedAt = payload.positionProvided ? timestamp : undefined; }
     if (action === 'removeStock') state.stocks = [];
-    if (action === 'analyze') { result = { id: 'test-analysis', symbol: q.symbol, name: q.name, createdAt: timestamp, mode: 'rules', model: '本机规则', advice, steps: [], sources: [], dataAsOf: timestamp }; state.analyses.unshift(result); }
+    if (action === 'analyze' && payload.mode !== 'agent') { result = { id: 'test-analysis', symbol: q.symbol, name: q.name, createdAt: timestamp, mode: 'rules', model: '本机规则', position: structuredClone(state.stocks[0]), advice, steps: [], sources: [], dataAsOf: timestamp }; state.analyses.unshift(result); }
+    if (action === 'analyze' && payload.mode === 'agent') {
+      if (!payload.retry) { window.__testJob('running'); pendingResearch = id; return; }
+      const job = state.researchJobs[0]; job.status = 'completed'; job.stages.forEach(s => {s.status='completed';delete s.error;});
+      window.__nativeEvent?.({name:'researchJob',payload:structuredClone(job)});
+      result = {id:'step-analysis',symbol:q.symbol,name:q.name,createdAt:timestamp,mode:'agent',model:'test-model',position:structuredClone(state.stocks[0]),advice,steps:[],sources:[],dataAsOf:timestamp};
+      state.analyses.unshift(result);
+    }
+    if (action === 'cancelResearch') {
+      const job = state.researchJobs?.[0];
+      if (job) {job.status='cancelled';job.stages.filter(s=>s.status==='running').forEach(s=>{s.status='cancelled';s.error='已取消，完成步骤已保留';});}
+      if (pendingResearch) {window.__nativeReply?.({id:pendingResearch,error:'研究已取消，完成步骤已保留'});pendingResearch=undefined;}
+      window.__nativeEvent?.({name:'researchJob',payload:structuredClone(job)}); result=true;
+    }
     if (action === 'saveSettings') { state.settings = payload.settings; if (payload.apiKey) { state.hasAPIKey = true; state.keyStatus = 'ready'; state.keyStorage = 'local'; } }
     if (action === 'deleteKey') { state.hasAPIKey = false; state.keyStatus = 'missing'; state.keyStorage = null; }
     if (action === 'setLogin') state.loginEnabled = payload.enabled;
@@ -91,6 +110,12 @@ try {
   await page.getByRole('button', { name: '研究工作台', exact: true }).click();
   await page.getByRole('heading', { name: '贵州茅台 · 决策卡' }).waitFor();
   await page.getByRole('heading', { name: '行动与失效条件' }).waitFor();
+  assert.equal(await page.locator('.full-advice .position-snapshot-notice').count(), 0, '新研究持仓匹配时不提示过期');
+  await page.getByRole('button', {name:'编辑持仓',exact:true}).click();
+  await page.getByLabel('持仓数量（股）').fill('200');
+  await page.getByRole('button', {name:'保存设置',exact:true}).click();
+  await page.locator('.full-advice .position-snapshot-notice').getByText('持仓或关注条件已更新。', {exact:false}).waitFor();
+
   assert.equal(await page.locator('.full-advice .dimension-item').count(), 5);
   await page.screenshot({ path: 'artifacts/03-research.png', fullPage: true });
   await page.getByRole('button', { name: '复盘记录', exact: true }).click();
@@ -119,6 +144,26 @@ try {
   await page.getByRole('button', {name:'保存偏好设置', exact:true}).click();
   await page.getByText('已配置（不回显）', {exact:true}).waitFor();
   await page.screenshot({ path: 'artifacts/04-settings.png', fullPage: true });
+  await page.getByRole('button', { name: '研究工作台', exact: true }).click();
+  await page.evaluate(() => window.__testJob());
+  const progress = page.getByRole('region', {name:'分步研究结果'});
+  await progress.getByText('主力动向请求超时，已完成步骤保留', {exact:true}).waitFor();
+  assert.equal(await progress.locator('.job-stage.completed').count(),3,'中断时展示已完成的核对和两维结果');
+  assert.equal(await progress.locator('.job-stage p').count(),3,'显示两个分步结论和一个错误');
+  await page.screenshot({path:'artifacts/06-partial-research.png',fullPage:true});
+  await progress.getByRole('button',{name:'继续未完成步骤'}).click();
+  await progress.getByText('已完成',{exact:true}).first().waitFor();
+  await page.waitForFunction(() => document.querySelectorAll('.job-stage.completed').length===7);
+  assert.equal(await page.evaluate(() => window.__testCalls.some(c=>c.action==='analyze'&&c.payload.retry===true)),true,'重试传入断点恢复标记');
+  await page.getByRole('button',{name:'开始 Agent 研究',exact:true}).click();
+  await progress.getByText('进行中',{exact:true}).first().waitFor();
+  await progress.getByRole('button',{name:'取消研究',exact:true}).click();
+  await progress.getByText('已取消',{exact:true}).first().waitFor();
+  assert.equal(await progress.locator('.job-stage.completed').count(),3,'取消后保留已完成步骤');
+  await progress.getByRole('button',{name:'继续未完成步骤'}).waitFor();
+  assert.equal(await page.evaluate(() => window.__testCalls.some(c=>c.action==='cancelResearch')),true);
+  await page.getByRole('button',{name:/偏好设置/}).click();
+
   await page.getByRole('button', { name: '清除全部本机数据', exact: true }).click();
   assert.equal(await page.getByRole('button', { name: '清除并退出' }).isDisabled(), true);
   await page.getByLabel('输入“清除全部数据”确认').fill('清除全部数据');
@@ -130,5 +175,5 @@ try {
   await page.screenshot({ path: 'artifacts/05-small-window.png', fullPage: true });
   assert.deepEqual(failures, []);
   assert.equal(await page.evaluate(() => window.__testCalls.some(c => c.action === 'cleanup')), false);
-  console.log('PASS: 无钥匙串入口、本地配置后不回显、更换密钥不回填、空值保留配置、研究与账户入口回归');
+  console.log('PASS: 分步结论、失败续跑、取消保留结果、SQLite密钥隐藏与持仓/账户入口回归');
 } finally { await browser.close(); await server.close(); }

@@ -20,3 +20,17 @@
 .stored-key{display:flex;align-items:center;gap:8px;min-height:36px;padding:8px 11px;background:#f4f8ee;border:1px solid #e0e8d7;border-radius:6px;color:#81986e}.stored-key>span{flex:1}.stored-key .text-button{font-size:10px}
 
 .api-address-help{margin:-7px 0 19px;font-size:10px;line-height:1.9;color:#879c75}.api-address-help p+p{margin-top:8px}.api-address-warning{padding:10px 12px;background:#faf4e9;border:1px solid #ede4d1;border-radius:6px;color:#a08a60}.api-request-preview{font-size:9px;overflow-wrap:anywhere;color:#9aaa87}.api-request-preview code{font-size:9px}
+
+.position-snapshot-notice{font-size:10px;color:#a58a5b;background:#faf4e9;border:1px solid #ede4d1;border-radius:6px;line-height:1.9;padding:10px 12px;margin:12px 0}
+
+.job-progress { margin-bottom: 22px; }
+.job-policy { padding: 0 24px 16px; color: var(--muted); font-size: 12px; line-height: 1.7; }
+.job-stages { margin: 0; padding: 0 24px 0 44px; }
+.job-stage { padding: 13px 0; border-top: 1px solid #e8eeea; font-size: 13px; }
+.job-stage-title { display: flex; justify-content: space-between; gap: 16px; }
+.job-stage-title span,.job-stage small { color: #748079; font-size: 11px; }
+.job-stage p { line-height: 1.8; margin: 9px 0; overflow-wrap: anywhere; }
+.job-stage.running strong { color: #168677; }
+.job-stage .job-error { color: #b04f42; }
+.job-actions { display: flex; align-items: center; gap: 16px; padding: 18px 24px; flex-wrap: wrap; }
+.job-dashboard { padding: 16px 20px; font-size: 12px; }

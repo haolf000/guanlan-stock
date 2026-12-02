@@ -14,6 +14,7 @@ final class MockProtocol: URLProtocol {
     static var requests: [[String: Any]] = []
     static var status = 200
     static var failure: URLError?
+    static var hangAt: Int?
     static var timeouts: [TimeInterval] = []
     static let lock = NSLock()
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -30,9 +31,11 @@ final class MockProtocol: URLProtocol {
         }
         if let data = body, let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] { Self.requests.append(object) }
         let status = Self.status
-        let failure = Self.failure
+        let failure = (payload["testFailure"] as? Int).map { URLError(URLError.Code(rawValue: $0)) } ?? Self.failure
+        let hang = Self.hangAt == Self.requests.count
         Self.timeouts.append(request.timeoutInterval)
         Self.lock.unlock()
+        if hang { return }
         if let failure { client?.urlProtocol(self, didFailWithError: failure); return }
         let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
@@ -132,53 +135,111 @@ final class MockProtocol: URLProtocol {
         let agent = ResearchAgent(session: URLSession(configuration: config))
         var q = quote(); q.timestamp = chinaDate()
         let stock = Stock(symbol: q.symbol, name: q.name)
-        let detail = StockDetail(symbol: q.symbol, quote: q)
-        let advice = Advice(stance: "建仓观察", summary: "证据不足，等待条件。", evidence: ["行情来自工具"], triggers: ["有效消息出现后重评"], risks: ["资金数据缺失"], limitations: ["仅当前快照"], sourceIDs: [], dimensions: ResearchCoverage.evaluate(detail))
-        let calls = ResearchAgent.toolLabels.keys.sorted().enumerated().map { index, name -> [String: Any] in ["id": "call-\(index)", "type": "function", "function": ["name": name, "arguments": "{}"]] }
-        let assistant: [String: Any] = ["role": "assistant", "content": NSNull(), "tool_calls": calls]
-        let first: [String: Any] = ["choices": [["message": assistant]]]
-        let final: [String: Any] = ["choices": [["message": ["role": "assistant", "content": String(decoding: try JSONEncoder().encode(advice), as: UTF8.self)]]]]
-        MockProtocol.responses = [first, final]; MockProtocol.requests = []
-        let result = try await agent.run(stock: stock, detail: detail, settings: Settings(), key: "unit-test-only") { _ in }
-        try check(result.steps.count == 7, "调用七个工具覆盖五维与持仓视角")
-        try check(result.snapshot?.quote?.price == q.price, "研究保留原始快照")
-        try check(result.position?.symbol == stock.symbol, "研究保留持仓快照")
-        try check(result.mode == "agent", "Agent与规则区分")
-        try check(MockProtocol.requests.count == 2, "工具回传后生成建议")
-        let messages = MockProtocol.requests.last?["messages"] as? [[String: Any]] ?? []
-        try check(messages.filter { $0["role"] as? String == "tool" }.count == 7, "七个工具结果确实回传")
-        let toolPayloads = messages.filter { $0["role"] as? String == "tool" }.compactMap { row -> [String: Any]? in guard let text = row["content"] as? String else { return nil }; return (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] }
-        let positionPayload = toolPayloads.compactMap { $0["positionContext"] as? [String: Any] }.first
-        try check(positionPayload?["status"] as? String == "unspecified", "未录入持仓通过工具标为未知")
-        try check(positionPayload?["shares"] == nil, "未知持仓不向模型伪造0股")
-        try check(result.advice.dimensions?.first(where: { $0.id == "main_force" })?.status == "unavailable", "检查资金工具不等于资金数据可用")
+        var detail = StockDetail(symbol: q.symbol, quote: q)
+        let row: [String: Any] = ["SECURITY_CODE": "600519", "REPORT_DATE": "2026-09-30 00:00:00", "NOTICE_DATE": "2026-10-30 00:00:00", "TOTALOPERATEREVE": 1000000, "PARENTNETPROFIT": 100000]
+        detail.financials = try MarketData.parseFinancials(["result": ["data": [row]]], symbol: stock.symbol)
+        detail.technicals = TechnicalSnapshot(asOf: chinaDate(Date(), "yyyy-MM-dd"), bars: 60)
+        detail.flows = [Flow(date: chinaDate(Date(), "yyyy-MM-dd"), main: 100, small: 1, medium: 1, large: 40, superLarge: 60, timestamp: chinaDate())]
+        detail.news = [NewsItem(id: "news-1", title: "测试公告", summary: "测试摘要", publishedAt: chinaDate(), source: "测试源", url: "https://data.eastmoney.com/1", kind: "announcement")]
+        let advice = Advice(stance: "条件观察", summary: "五维结论存在分歧，按条件评估。", evidence: ["行情快照"], triggers: ["确认后重评", "条件失效则放弃"], risks: ["数据延迟"], limitations: [], sourceIDs: ["news-1"])
+        func reply(_ object: Any) throws -> [String: Any] { ["choices": [["message": ["content": String(decoding: try JSONSerialization.data(withJSONObject: object), as: UTF8.self)]]]] }
+        let dimension = try reply(["summary": "基于已披露的带日期数据分析，注意覆盖限制。", "sourceIDs": [String]()] as [String: Any])
+        let news = try reply(["summary": "公告只有标题摘要，需核对原文。", "sourceIDs": ["news-1"]] as [String: Any])
+        let final = try reply(jsonObject(advice))
+        let responses = [dimension, dimension, dimension, news, dimension, final]
+        MockProtocol.requests = []; MockProtocol.timeouts = []; MockProtocol.responses = responses
+        let store = JobCheckpoint()
+        let job = ResearchJob.create(stock: stock, detail: detail, settings: Settings())
+        let result = try await agent.resume(job, key: "unit-test-only") { await store.save($0) }
+        let completed = await store.load()!
+        try check(result.steps.count == 7 && completed.stages.allSatisfy { $0.status == "completed" }, "核对、五维独立分析、汇总共七步")
+        try check(MockProtocol.requests.count == 6, "五个独立模型请求及一次持仓汇总")
+        try check(MockProtocol.timeouts.allSatisfy { $0 > 170 && $0 <= 180 }, "每步请求上限180秒")
+        try check(result.advice.dimensions?.count == 5, "最终完整覆盖五维")
+        try check(result.snapshot?.quote?.price == q.price && result.position?.symbol == stock.symbol, "保留数据和持仓快照")
+        let firstMessages = MockProtocol.requests.first?["messages"] as? [[String: Any]] ?? []
+        let firstInput = firstMessages.last?["content"] as? String ?? ""
+        try check(firstInput.contains("reports") && !firstInput.contains("dailyFlows"), "基本面步骤只接收相关精简证据")
+        let finalMessages = MockProtocol.requests.last?["messages"] as? [[String: Any]] ?? []
+        let finalInput = try JSONSerialization.jsonObject(with: Data((finalMessages.last?["content"] as? String ?? "{}").utf8)) as? [String: Any] ?? [:]
+        try check((finalInput["dimensions"] as? [Any])?.count == 5 && finalInput["reports"] == nil, "持仓汇总使用五维结论而不重复全部原始数据")
+        let pos = (finalInput["position"] as? [String: Any])?["positionContext"] as? [String: Any]
+        try check(pos?["status"] as? String == "unspecified" && pos?["shares"] == nil, "未知持仓不伪造0股")
+        try check(result.advice.limitations.contains { $0.contains("研究开始时") }, "长任务标记历史快照与复核要求")
+        try check(result.advice.dimensions?.first?.status == "partial", "模型解释不覆盖可信可用状态")
+        MockProtocol.requests = []; MockProtocol.responses = [dimension, dimension, ["testFailure": URLError.timedOut.rawValue]]
+        do { _ = try await agent.resume(job, key: "unit-test-only") { await store.save($0) }; throw AppError("应超时") } catch { try check(error.localizedDescription.contains("主力动向") && error.localizedDescription.contains("超时"), "超时标明失败维度") }
+        let failed = await store.load()!
+        try check(failed.status == "failed" && failed.stages.filter { $0.status == "completed" }.count == 3, "中途超时保留核对及前两维结论")
+        try check(failed.stages[3].status == "failed" && failed.stages[1].result != nil, "失败步骤与完成结论分别存储")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("research-checkpoint-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try Storage(directory: root)
+        try db.put("researchJobs", [job.symbol: failed])
+        let restored = db.get("researchJobs", as: [String: ResearchJob].self)![job.symbol]!
+        try check(restored.stages[1].result?.summary == failed.stages[1].result?.summary, "SQLite恢复中断结果")
+        let encoded = String(decoding: try JSONEncoder().encode(restored), as: UTF8.self)
+        try check(!encoded.contains("unit-test-only"), "持久化快照不含密钥")
+        MockProtocol.responses = [dimension, news, dimension, final]
+        _ = try await agent.resume(restored, key: "unit-test-only") { await store.save($0) }
+        try check(MockProtocol.requests.count == 7, "重试只调用失败维度及后三步，不重复已完成维度")
+        var interrupted = failed; interrupted.status = "running"; interrupted.stages[3].status = "running"; interrupted.interrupt()
+        try check(interrupted.status == "interrupted" && interrupted.stages[3].status == "failed" && interrupted.stages[1].result != nil, "重启标记中断且保留完成结果")
+        var exhausted = failed; exhausted.elapsed = 900
+        MockProtocol.requests = []; MockProtocol.responses = []
+        do { _ = try await agent.resume(exhausted, key: "unit-test-only") { await store.save($0) }; throw AppError("应拒绝超预算") } catch { try check(error.localizedDescription.contains("15分钟"), "累计15分钟预算包含此前失败步骤") }
+        try check(MockProtocol.requests.isEmpty, "超预算不再产生模型请求")
+        var nearDeadline = failed; nearDeadline.elapsed = 899.95
+        MockProtocol.requests = []; MockProtocol.responses = [dimension]; MockProtocol.hangAt = 1
+        do { _ = try await agent.resume(nearDeadline, key: "unit-test-only") { await store.save($0) }; throw AppError("应触发剩余预算") } catch { try check(error.localizedDescription.contains("超时"), "实际请求受剩余整次预算限制") }
+        try check(MockProtocol.timeouts.last.map { $0 < 0.1 } == true, "整次剩余时间小于180秒时缩短当前请求")
+        MockProtocol.hangAt = nil
+        let timer = Date()
+        do { let _: Int = try await researchDeadline(seconds: 0.03) { try await Task.sleep(nanoseconds: 60_000_000_000); return 1 }; throw AppError("应触发硬超时") } catch { try check(error.localizedDescription.contains("超时") && Date().timeIntervalSince(timer) < 1, "截止计时实际取消等待任务") }
+        MockProtocol.requests = []; MockProtocol.responses = [dimension]; MockProtocol.hangAt = 1
+        let cancelStore = JobCheckpoint()
+        let task = Task { try await agent.resume(job, key: "unit-test-only") { await cancelStore.save($0) } }
+        for _ in 0..<100 {
+            if await cancelStore.load()?.stages[1].status == "running" { break }
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        task.cancel()
+        do { _ = try await task.value; throw AppError("应取消") } catch { try check(error.localizedDescription.contains("取消"), "取消传递至网络任务") }
+        let cancelled = await cancelStore.load()!
+        try check(cancelled.status == "cancelled" && cancelled.advice == nil && cancelled.stages[0].status == "completed", "取消保留完成步骤但不生成建议")
+        MockProtocol.hangAt = nil
         var flat = stock; flat.positionConfirmedAt = chinaDate()
-        MockProtocol.responses = [first, final]
-        let emptyPosition = try await agent.run(stock: flat, detail: detail, settings: Settings(), key: "unit-test-only") { _ in }
-        try check(emptyPosition.position?.positionContext.status == "flat", "已确认0股也能完成Agent建仓研究")
-        var missingDimension = advice; missingDimension.dimensions?.removeLast()
-        MockProtocol.responses = [first, ["choices": [["message": ["content": String(decoding: try JSONEncoder().encode(missingDimension), as: UTF8.self)]]]]]
-        do { _ = try await agent.run(stock: stock, detail: detail, settings: Settings(), key: "unit-test-only") { _ in }; throw AppError("漏掉维度应拒绝") } catch { try check(error.localizedDescription.contains("五个维度"), "拒绝未覆盖全部维度的建议") }
-        var fabricatedAvailability = advice; fabricatedAvailability.dimensions = advice.dimensions?.map { item in var value = item; value.status = "available"; value.evidence = ["虚构证据"]; return value }
-        MockProtocol.responses = [first, ["choices": [["message": ["content": String(decoding: try JSONEncoder().encode(fabricatedAvailability), as: UTF8.self)]]]]]
-        let verified = try await agent.run(stock: flat, detail: detail, settings: Settings(), key: "unit-test-only") { _ in }
-        try check(verified.advice.dimensions?.first(where: { $0.id == "fundamentals" })?.status == "unavailable", "模型不能伪造基本面可用状态")
-        try check(verified.advice.dimensions?.allSatisfy { !$0.evidence.contains("虚构证据") } == true, "维度证据来自程序校验的数据")
-        MockProtocol.responses = [final]
-        do { _ = try await agent.run(stock: stock, detail: detail, settings: Settings(), key: "unit-test-only") { _ in }; throw AppError("未调用工具的回答应拒绝") } catch { try check(error.localizedDescription.contains("证据核对"), "拒绝未调查就给建议") }
-        var bad = advice; bad.sourceIDs = ["invented-source"]
-        MockProtocol.responses = [first, ["choices": [["message": ["content": String(decoding: try JSONEncoder().encode(bad), as: UTF8.self)]]]]]
-        do { _ = try await agent.run(stock: stock, detail: detail, settings: Settings(), key: "unit-test-only") { _ in }; throw AppError("虚构引用应拒绝") } catch { try check(error.localizedDescription.contains("未检索到"), "拒绝虚构引用") }
-        MockProtocol.failure = URLError(.timedOut); MockProtocol.requests = []; MockProtocol.timeouts = []
-        do { _ = try await agent.run(stock: stock, detail: detail, settings: Settings(), key: "unit-test-only") { _ in }; throw AppError("超时应返回地址提示") } catch { try check(error.localizedDescription.contains("/v1") && error.localizedDescription.contains("超时"), "超时提示核对路径，不断言一定是漏填v1") }
-        try check(MockProtocol.requests.count == 1, "超时不增加自动请求")
-        try check(MockProtocol.timeouts == [60], "保留现有请求等待时间")
-        MockProtocol.failure = nil; MockProtocol.status = 404; MockProtocol.responses = [[:]]
-        do { _ = try await agent.run(stock: stock, detail: detail, settings: Settings(), key: "unit-test-only") { _ in }; throw AppError("404应返回地址提示") } catch { try check(error.localizedDescription.contains("404") && error.localizedDescription.contains("/v1"), "404提示完整API基础路径") }
+        MockProtocol.responses = responses
+        let flatResult = try await agent.run(stock: flat, detail: detail, settings: Settings(), key: "unit-test-only") { _ in }
+        try check(flatResult.position?.positionContext.status == "flat", "确认0股仍可完成建仓研究")
+        var held = stock; held.shares = 100; held.cost = 1500
+        MockProtocol.responses = responses
+        let heldResult = try await agent.run(stock: held, detail: detail, settings: Settings(), key: "unit-test-only") { _ in }
+        try check(heldResult.position?.positionContext.status == "holding", "正持仓完成持仓研究")
+        var missing = detail; missing.financials = nil
+        MockProtocol.requests = []; MockProtocol.responses = Array(responses.dropFirst())
+        let missingResult = try await agent.run(stock: stock, detail: missing, settings: Settings(), key: "unit-test-only") { _ in }
+        try check(MockProtocol.requests.count == 5 && missingResult.advice.dimensions?.first?.status == "unavailable", "完全缺失的维度记录限制并跳过无意义模型调用")
+        MockProtocol.responses = [try reply(["summary": "虚构引用", "sourceIDs": ["invented"]] as [String: Any])]
+        do { _ = try await agent.resume(job, key: "unit-test-only") { await store.save($0) }; throw AppError("应拒绝引用") } catch { try check(error.localizedDescription.contains("未检索到"), "维度拒绝虚构引用") }
+        var bad = advice; bad.sourceIDs = ["invented"]
+        MockProtocol.responses = Array(responses.dropLast()) + [try reply(jsonObject(bad))]
+        do { _ = try await agent.resume(job, key: "unit-test-only") { await store.save($0) }; throw AppError("应拒绝引用") } catch { try check(error.localizedDescription.contains("未检索到"), "汇总拒绝虚构引用") }
+        let failedSynthesis = await store.load()!
+        try check(failedSynthesis.stages.filter { $0.status == "completed" }.count == 6, "汇总失败保留全部五维结果")
+        MockProtocol.status = 404; MockProtocol.responses = [[:]]
+        do { _ = try await agent.resume(job, key: "unit-test-only") { await store.save($0) }; throw AppError("应404") } catch { try check(error.localizedDescription.contains("404") && error.localizedDescription.contains("/v1"), "保留API基础路径提示") }
         MockProtocol.status = 200
-        try check(try ResearchAgent.endpoint("https://example.test").path == "/chat/completions", "只提示不改写用户基础路径")
+        try check(try ResearchAgent.endpoint("https://example.test/custom").path == "/custom/chat/completions", "不改写自定义路径")
         var stale = detail; stale.quote?.timestamp = "2020-01-01 10:00:00"
-        do { _ = try await agent.run(stock: stock, detail: stale, settings: Settings(), key: "unit-test-only") { _ in }; throw AppError("旧行情应拒绝") } catch { try check(error.localizedDescription.contains("过期"), "Agent也遵守数据过期门禁") }
+        do { _ = try await agent.run(stock: stock, detail: stale, settings: Settings(), key: "unit-test-only") { _ in }; throw AppError("应拒绝旧行情") } catch { try check(error.localizedDescription.contains("过期"), "新任务拒绝过期初始报价") }
+        var historical = failedSynthesis; historical.snapshot?.quote?.timestamp = "2020-01-01 10:00:00"
+        MockProtocol.responses = [final]
+        let dated = try await agent.resume(historical, key: "unit-test-only") { _ in }
+        try check(dated.advice.limitations.contains { $0.contains("暂停直接操作判断") }, "续跑旧快照不丢弃五维但明确暂停当前操作判断")
+        let legacySettings = try JSONDecoder().decode(Settings.self, from: JSONEncoder().encode(Settings()))
+        try check(legacySettings.model == Settings().model, "既有设置无需迁移即可解码")
     }
     static func probe() async throws {
         let market = MarketData()
@@ -299,4 +360,10 @@ final class FakeCredentialStorage: CredentialAccess {
     func read() throws -> String? { readCount += 1; return value }
     func save(_ key: String) throws { saveCount += 1; value = key; present = true }
     func remove() throws { removeCount += 1; value = nil; present = false }
+}
+
+actor JobCheckpoint {
+    private var value: ResearchJob?
+    func save(_ job: ResearchJob) { value = job }
+    func load() -> ResearchJob? { value }
 }

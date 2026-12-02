@@ -228,9 +228,10 @@ struct AppState: Codable {
     var dataDirectory: String
     var loginEnabled: Bool
     var notificationStatus: String
-    var version: String = "0.2.2"
+    var version: String = "0.3.0"
     var keyStatus: String = "missing"
     var keyStorage: String? = nil
+    var researchJobs: [ResearchJob] = []
 }
 func scheduledTrading(_ now: Date = Date()) -> Bool {
     var calendar = Calendar(identifier: .gregorian); calendar.timeZone = chinaZone
@@ -246,4 +247,43 @@ func marketLabel(_ now: Date = Date(), provider: String = "") -> String {
     let minute = calendar.component(.hour, from: now) * 60 + calendar.component(.minute, from: now)
     if !calendar.isDateInWeekend(now) && minute >= 690 && minute < 780 { return "午间休市" }
     return "非交易时段"
+}
+
+// Checkpoints contain input data and public conclusions, never API credentials.
+struct ResearchStage: Codable {
+    var id: String
+    var label: String
+    var status: String = "pending"
+    var startedAt: String? = nil
+    var elapsed: Double = 0
+    var error: String? = nil
+    var result: ResearchDimension? = nil
+    var sourceIDs: [String] = []
+}
+struct ResearchJob: Codable {
+    var id: String = UUID().uuidString
+    var symbol: String
+    var createdAt: String = chinaDate()
+    var status: String = "running"
+    var position: Stock
+    var snapshot: StockDetail?
+    var model: String
+    var apiBase: String
+    var elapsed: Double = 0
+    var stages: [ResearchStage]
+    var advice: Advice? = nil
+    static func create(stock: Stock, detail: StockDetail, settings: Settings) -> ResearchJob {
+        let stages = [ResearchStage(id: "verify", label: "核对数据与持仓快照")] + [("fundamentals", "基本面"), ("capital", "资金面"), ("main_force", "主力动向"), ("news", "消息面"), ("technicals", "技术面")].map { ResearchStage(id: $0.0, label: $0.1 + "分析") } + [ResearchStage(id: "synthesis", label: "结合持仓汇总操作条件")]
+        return ResearchJob(symbol: stock.symbol, position: stock, snapshot: detail, model: settings.model, apiBase: settings.apiBase, stages: stages)
+    }
+    mutating func interrupt() {
+        guard status == "running" else { return }
+        status = "interrupted"
+        for index in stages.indices where stages[index].status == "running" {
+            let delta = min(180, max(0, parseChina(stages[index].startedAt ?? "").map { Date().timeIntervalSince($0) } ?? 0))
+            elapsed += delta; stages[index].elapsed += delta
+            stages[index].status = "failed"; stages[index].error = "应用已退出；已完成步骤保留，可手动继续。中断等待按不超过180秒计入预算"
+        }
+    }
+    var summary: ResearchJob { var copy = self; copy.snapshot = nil; return copy }
 }

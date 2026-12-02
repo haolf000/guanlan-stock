@@ -31,6 +31,8 @@ final class AppController: NSObject, WKScriptMessageHandler, WKNavigationDelegat
     var wiping = false
     var notificationStatus = "未启用"
     var analysisBusy = Set<String>()
+    var researchTasks: [String: Task<AnalysisRecord, Error>] = [:]
+    var researchJobs: [String: ResearchJob] = [:]
     var detailsRefreshing = false
     var detailTasks: [String: Task<StockDetail, Error>] = [:]
     var alertKeys: Set<String>
@@ -47,6 +49,9 @@ final class AppController: NSObject, WKScriptMessageHandler, WKNavigationDelegat
         alertKeys = Set(storage.get("alertKeys", as: [String].self) ?? [])
         modelRequests = storage.get("modelRequests", as: [String].self) ?? []
         super.init()
+        researchJobs = storage.get("researchJobs", as: [String: ResearchJob].self) ?? [:]
+        for symbol in Array(researchJobs.keys) { researchJobs[symbol]?.interrupt() }
+        try? storage.put("researchJobs", researchJobs)
     }
     func launch() {
         let config = WKWebViewConfiguration()
@@ -96,8 +101,8 @@ final class AppController: NSObject, WKScriptMessageHandler, WKNavigationDelegat
     func state() -> AppState {
         let indexes = ["sh000001", "sz399001", "sz399006"].compactMap { quotes[$0] }
         let status = Date().timeIntervalSince(lastProviderCheck) < 300 ? marketLabel(provider: providerStatus) : marketLabel()
-        let summaries = analyses.map { record -> AnalysisRecord in var summary = record; summary.snapshot = nil; summary.position = nil; return summary }
-        return AppState(stocks: stocks, quotes: quotes, indexes: indexes, settings: settings, hasAPIKey: credentials.hasKey, alerts: alerts, analyses: summaries, marketStatus: status, lastRefresh: lastRefresh, refreshing: refreshing, error: error, dataDirectory: storage.directory.path, loginEnabled: loginEnabled, notificationStatus: notificationStatus, keyStatus: credentials.status.rawValue, keyStorage: credentials.persistence)
+        let summaries = analyses.map { record -> AnalysisRecord in var summary = record; summary.snapshot = nil; return summary }
+        return AppState(stocks: stocks, quotes: quotes, indexes: indexes, settings: settings, hasAPIKey: credentials.hasKey, alerts: alerts, analyses: summaries, marketStatus: status, lastRefresh: lastRefresh, refreshing: refreshing, error: error, dataDirectory: storage.directory.path, loginEnabled: loginEnabled, notificationStatus: notificationStatus, keyStatus: credentials.status.rawValue, keyStorage: credentials.persistence, researchJobs: researchJobs.values.map(\.summary))
     }
     func emit(_ name: String, _ payload: Any) {
         guard !wiping, let data = try? JSONSerialization.data(withJSONObject: ["name": name, "payload": payload], options: [.fragmentsAllowed]), let string = String(data: data, encoding: .utf8) else { return }
@@ -173,7 +178,9 @@ final class AppController: NSObject, WKScriptMessageHandler, WKNavigationDelegat
         let task = Task<StockDetail, Error> { [self] in
             let result = await market.detail(stock, quote: snapshot)
             guard epoch == generation, !wiping, stocks.contains(where: { $0.symbol == symbol }) else { throw AppError("数据请求已取消") }
-            var detail = result.0; detail.quote = quotes[symbol]; detail.rules = RuleEngine.analyze(stock: stock, detail: detail)
+            var detail = result.0; detail.quote = quotes[symbol]
+            guard let currentStock = stocks.first(where: { $0.symbol == symbol }) else { throw AppError("股票已从自选中移除") }
+            detail.rules = RuleEngine.analyze(stock: currentStock, detail: detail)
             let previousDetail = details[symbol]
             details[symbol] = detail
             checkNewsAndFlowAlerts(stock: stock, old: previousDetail, new: detail)
@@ -243,34 +250,64 @@ final class AppController: NSObject, WKScriptMessageHandler, WKNavigationDelegat
             addAlert(stock: stock, key: "flow-sign", title: "当日资金净流向变化", message: String(format: "累计资金统计转为%@ %.2f 万元；%@。", current.main >= 0 ? "净流入" : "净流出", abs(current.main) / 10000, current.timestamp ?? current.date), kind: "flow")
         }
     }
-    func analyze(_ symbol: String, automatic: Bool = false, useRules: Bool = false) async throws -> AnalysisRecord {
-        guard !wiping, let stock = stocks.first(where: { $0.symbol == symbol }) else { throw AppError("请先添加股票") }
-        guard !analysisBusy.contains(symbol) else { throw AppError("这只股票正在研究中，请稍候") }
-        analysisBusy.insert(symbol); defer { analysisBusy.remove(symbol) }
+    func analyze(_ symbol: String, automatic: Bool = false, useRules: Bool = false, retry: Bool = false) async throws -> AnalysisRecord {
+        guard !wiping, !analysisBusy.contains(symbol) else { throw AppError("这只股票正在研究中，请稍候") }
+        analysisBusy.insert(symbol)
+        let task = Task { try await self.performAnalysis(symbol, automatic: automatic, useRules: useRules, retry: retry) }
+        researchTasks[symbol] = task
+        defer { researchTasks[symbol] = nil; analysisBusy.remove(symbol) }
+        return try await task.value
+    }
+    func saveResearchJob(_ job: ResearchJob, epoch: Int) throws {
+        guard epoch == generation, !wiping, stocks.contains(where: { $0.symbol == job.symbol }) else { throw AppError("研究已取消") }
+        if Task.isCancelled && ["running", "completed"].contains(job.status) { throw CancellationError() }
+        var next = researchJobs; next[job.symbol] = job
+        try storage.put("researchJobs", next); researchJobs = next
+        emit("researchJob", jsonObject(job.summary))
+    }
+    func performAnalysis(_ symbol: String, automatic: Bool, useRules: Bool, retry: Bool) async throws -> AnalysisRecord {
+        guard let initialStock = stocks.first(where: { $0.symbol == symbol }) else { throw AppError("请先添加股票") }
         let modelKey = useRules ? nil : try credentials.keyForResearch()
         if !useRules && modelKey == nil { throw AppError("请先在偏好设置配置模型 API 密钥；也可选择本机规则分析") }
-        let epoch = generation
-        emit("research", ["symbol": symbol, "status": "running", "step": "正在刷新证据"])
+        let epoch = generation, started = Date()
+        emit("research", ["symbol": symbol, "status": "running", "step": retry ? "正在恢复未完成步骤" : "正在刷新证据"])
         defer { if epoch == generation, !wiping { emit("research", ["symbol": symbol, "status": "idle"]) } }
-        await refreshQuotesOnly()
-        let detail = try await loadDetail(symbol, force: true)
-        guard epoch == generation, !wiping else { throw AppError("分析已取消") }
         let record: AnalysisRecord
         if let key = modelKey {
-            modelRequests = modelRequests.filter { if let time = parseChina($0) { return Date().timeIntervalSince(time) < 3600 }; return false }
-            guard modelRequests.count < (automatic ? 6 : 12) else { throw AppError("已达到每小时分析次数上限，稍后再试") }
-            if automatic, let recent = analyses.first(where: { $0.symbol == symbol && $0.mode == "agent" }), let time = parseChina(recent.createdAt), Date().timeIntervalSince(time) < 600 { throw AppError("距上次分析不足 10 分钟，已合并本次触发") }
+            var job: ResearchJob
+            if retry {
+                guard let saved = researchJobs[symbol], ["failed", "cancelled", "interrupted"].contains(saved.status) else { throw AppError("没有可重试的研究，请开始新研究") }
+                let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+                guard try encoder.encode(initialStock) == encoder.encode(saved.position), saved.model == settings.model, saved.apiBase == settings.apiBase else { throw AppError("持仓或模型配置已变化，请开始新研究，避免混用不同输入") }
+                guard saved.createdAt.hasPrefix(chinaDate(Date(), "yyyy-MM-dd")), saved.elapsed < ResearchAgent.totalTimeout else { throw AppError("原快照已跨日或已达到15分钟上限，请开始新研究") }
+                job = saved
+            } else {
+                await refreshQuotesOnly()
+                let detail = try await researchDeadline(seconds: min(180, ResearchAgent.totalTimeout - Date().timeIntervalSince(started))) { try await self.loadDetail(symbol, force: true) }
+                try Task.checkCancellation()
+                guard epoch == generation, !wiping, let currentStock = stocks.first(where: { $0.symbol == symbol }) else { throw AppError("分析已取消") }
+                job = ResearchJob.create(stock: currentStock, detail: detail, settings: settings)
+                job.elapsed = Date().timeIntervalSince(started)
+            }
+            modelRequests = modelRequests.filter { parseChina($0).map { Date().timeIntervalSince($0) < 3600 } ?? false }
+            guard modelRequests.count < (automatic ? 6 : 12) else { throw AppError("已达到每小时研究次数上限，稍后再试") }
+            if automatic, let recent = analyses.first(where: { $0.symbol == symbol && $0.mode == "agent" }), let time = parseChina(recent.createdAt), Date().timeIntervalSince(time) < 600 { throw AppError("距上次分析不足10分钟，已合并触发") }
             modelRequests.append(chinaDate()); try storage.put("modelRequests", modelRequests)
-            let currentSettings = settings
-            record = try await agent.run(stock: stock, detail: detail, settings: currentSettings, key: key) { [weak self] step in
-                await MainActor.run { self?.emit("research", ["symbol": symbol, "status": "running", "step": step.label, "trace": jsonObject(step)]) }
+            record = try await agent.resume(job, key: key) { [weak self] progress in
+                guard let self else { throw CancellationError() }
+                try self.saveResearchJob(progress, epoch: epoch)
             }
         } else {
-            record = AnalysisRecord(symbol: symbol, name: stock.name, mode: "rules", model: "本机规则", advice: detail.rules ?? RuleEngine.analyze(stock: stock, detail: detail), steps: [], sources: [], dataAsOf: detail.quote?.timestamp ?? "无有效行情", snapshot: detail, position: stock)
+            await refreshQuotesOnly()
+            let detail = try await loadDetail(symbol, force: true)
+            try Task.checkCancellation()
+            guard let stock = stocks.first(where: { $0.symbol == symbol }) else { throw AppError("股票已移除") }
+            record = AnalysisRecord(symbol: symbol, name: stock.name, mode: "rules", model: "本机规则", advice: RuleEngine.analyze(stock: stock, detail: detail), steps: [], sources: [], dataAsOf: detail.quote?.timestamp ?? "无有效行情", snapshot: detail, position: stock)
         }
+        try Task.checkCancellation()
         guard epoch == generation, !wiping, stocks.contains(where: { $0.symbol == symbol }) else { throw AppError("分析已取消") }
         try storage.append(record, kind: "analysis", id: record.id)
-        analyses.insert(record, at: 0); analyses = Array(analyses.prefix(100)); broadcast()
+        analyses.removeAll { $0.id == record.id }; analyses.insert(record, at: 0); analyses = Array(analyses.prefix(100)); broadcast()
         return record
     }
     func refreshQuotesOnly() async {
@@ -299,6 +336,7 @@ final class AppController: NSObject, WKScriptMessageHandler, WKNavigationDelegat
         guard !wiping else { throw AppError("正在清理") }
         wiping = true; generation += 1; timer?.invalidate(); timer = nil
         detailTasks.values.forEach { $0.cancel() }; detailTasks.removeAll()
+        researchTasks.values.forEach { $0.cancel() }; researchTasks.removeAll()
         market.cancelAll(); agent.cancel()
         credentials.invalidate()
         do {
@@ -347,6 +385,8 @@ final class AppController: NSObject, WKScriptMessageHandler, WKNavigationDelegat
         case "addStock": try await addStock(payload["code"] as? String ?? ""); return jsonObject(state())
         case "removeStock":
             let symbol = payload["symbol"] as? String ?? ""
+            researchTasks[symbol]?.cancel()
+            var nextJobs = researchJobs; nextJobs[symbol] = nil; try storage.put("researchJobs", nextJobs); researchJobs = nextJobs
             let next = stocks.filter { $0.symbol != symbol }; try storage.put("stocks", next); stocks = next; details[symbol] = nil
             broadcast(); return jsonObject(state())
         case "savePosition":
@@ -362,7 +402,8 @@ final class AppController: NSObject, WKScriptMessageHandler, WKNavigationDelegat
             if var detail = details[symbol] { detail.rules = RuleEngine.analyze(stock: next[index], detail: detail); details[symbol] = detail; emit("detail", jsonObject(detail)) }
             broadcast(); return jsonObject(state())
         case "getDetail": return jsonObject(try await loadDetail(payload["symbol"] as? String ?? "", force: payload["force"] as? Bool ?? false))
-        case "analyze": return jsonObject(try await analyze(payload["symbol"] as? String ?? "", useRules: payload["mode"] as? String == "rules"))
+        case "analyze": return jsonObject(try await analyze(payload["symbol"] as? String ?? "", useRules: payload["mode"] as? String == "rules", retry: payload["retry"] as? Bool ?? false))
+        case "cancelResearch": researchTasks[payload["symbol"] as? String ?? ""]?.cancel(); return true
         case "saveSettings": try await saveSettings(payload); return jsonObject(state())
         case "deleteKey": try credentials.remove(); guard !wiping else { throw AppError("应用正在清理") }; settings.autoAnalyze = false; try storage.put("settings", settings); broadcast(); return jsonObject(state())
         case "setLogin":

@@ -21,7 +21,7 @@ export function invoke<T = unknown>(action: string, payload: Record<string, unkn
     const handler = window.webkit?.messageHandlers?.guanlan;
     if (!handler) { reject(new Error('请打开已构建的「观澜.app」。浏览器预览不连接真实行情和本机数据。')); return; }
     const id = crypto.randomUUID();
-    const timer = setTimeout(() => { pending.delete(id); reject(new Error('请求超时，请检查网络后重试。')); }, action === 'analyze' ? 540_000 : 120_000);
+    const timer = setTimeout(() => { pending.delete(id); if (action === 'analyze') handler.postMessage({ id: crypto.randomUUID(), action: 'cancelResearch', payload: { symbol: payload.symbol } }); reject(new Error('请求超时，研究已请求取消；已完成步骤保留。')); }, action === 'analyze' ? 960_000 : 120_000);
     pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
     handler.postMessage({ id, action, payload });
   });
