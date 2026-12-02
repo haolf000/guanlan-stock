@@ -1,5 +1,50 @@
 import Foundation
-import Security
+
+// User-requested, unencrypted local database storage. Secrets never enter
+// app-state JSON, preferences, history or the web bridge's replies.
+protocol CredentialAccess {
+    var exists: Bool { get }
+    func read() throws -> String?
+    func save(_ key: String) throws
+    func remove() throws
+}
+
+struct DatabaseCredentialStore: CredentialAccess {
+    let storage: Storage
+    var exists: Bool { (try? storage.hasModelCredential()) ?? false }
+    func read() throws -> String? { try storage.readModelCredential() }
+    func save(_ key: String) throws { try storage.saveModelCredential(key) }
+    func remove() throws { try storage.removeModelCredential() }
+}
+
+enum CredentialStatus: String { case configured, ready, missing, unavailable }
+
+@MainActor final class CredentialCache {
+    private let store: CredentialAccess
+    private var secret: String?
+    private var failed = false
+    init(store: CredentialAccess) { self.store = store }
+    var hasKey: Bool { secret != nil || store.exists }
+    var status: CredentialStatus { failed ? .unavailable : secret != nil ? .ready : store.exists ? .configured : .missing }
+    var persistence: String? { hasKey ? "local" : nil }
+
+    func keyForResearch() throws -> String? {
+        if let secret { return secret }
+        do {
+            secret = try store.read()
+            failed = false
+            return secret
+        } catch { failed = true; throw error }
+    }
+    func save(_ raw: String) throws {
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty, key.count <= 2000 else { throw AppError("请输入有效的 API 密钥") }
+        try store.save(key)
+        secret = key; failed = false
+    }
+    func invalidate() { secret = nil; failed = false }
+    func remove() throws { try store.remove(); invalidate() }
+}
 
 final class Storage {
     let directory: URL
@@ -9,6 +54,8 @@ final class Storage {
         try FileManager.default.createDirectory(at: self.directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         guard sqlite3_open(self.directory.appendingPathComponent("guanlan.sqlite").path, &db) == SQLITE_OK else { throw AppError("无法打开本机数据库") }
         try execute("PRAGMA journal_mode=WAL")
+        try execute("PRAGMA secure_delete=ON")
+        try execute("CREATE TABLE IF NOT EXISTS credentials (account TEXT PRIMARY KEY, value TEXT NOT NULL)")
         try execute("CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value BLOB NOT NULL)")
         try execute("CREATE TABLE IF NOT EXISTS history (id TEXT PRIMARY KEY, kind TEXT NOT NULL, created_at TEXT NOT NULL, value BLOB NOT NULL)")
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: self.directory.appendingPathComponent("guanlan.sqlite").path)
@@ -60,34 +107,40 @@ final class Storage {
         }
         return records
     }
+    func hasModelCredential() throws -> Bool {
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT 1 FROM credentials WHERE account='model-api-key' LIMIT 1", -1, &statement, nil) == SQLITE_OK else { throw AppError("无法检查本地模型配置") }
+        defer { sqlite3_finalize(statement) }
+        let status = sqlite3_step(statement)
+        guard status == SQLITE_ROW || status == SQLITE_DONE else { throw AppError("无法检查本地模型配置") }
+        return status == SQLITE_ROW
+    }
+    func readModelCredential() throws -> String? {
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT value FROM credentials WHERE account='model-api-key' LIMIT 1", -1, &statement, nil) == SQLITE_OK else { throw AppError("无法读取本地模型配置，请重新配置 API 密钥") }
+        defer { sqlite3_finalize(statement) }
+        let status = sqlite3_step(statement)
+        if status == SQLITE_DONE { return nil }
+        guard status == SQLITE_ROW, let text = sqlite3_column_text(statement, 0), sqlite3_column_bytes(statement, 0) <= 8000 else { throw AppError("本地模型密钥格式无效，请重新配置") }
+        let key = String(cString: text)
+        guard !key.isEmpty, key.count <= 2000 else { throw AppError("本地模型密钥格式无效，请重新配置") }
+        return key
+    }
+    func saveModelCredential(_ key: String) throws {
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO credentials(account,value) VALUES('model-api-key',?)", -1, &statement, nil) == SQLITE_OK else { throw AppError("无法保存本地模型密钥") }
+        defer { sqlite3_finalize(statement) }
+        let result = key.withCString { sqlite3_bind_text(statement, 1, $0, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)) }
+        guard result == SQLITE_OK, sqlite3_step(statement) == SQLITE_DONE else { throw AppError("本地模型密钥保存失败") }
+    }
+    func removeModelCredential() throws {
+        try execute("DELETE FROM credentials WHERE account='model-api-key'")
+        try execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    }
     func wipe() throws {
         close()
         // Only this app's dedicated directory is owned by the cleanup operation.
         guard directory.lastPathComponent == appID else { throw AppError("清理目录校验失败") }
         if FileManager.default.fileExists(atPath: directory.path) { try FileManager.default.removeItem(at: directory) }
-    }
-}
-
-enum KeyStore {
-    static let account = "model-api-key"
-    static func read() -> String? {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: appID, kSecAttrAccount as String: account, kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
-    }
-    static func save(_ key: String) throws {
-        let identity: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: appID, kSecAttrAccount as String: account]
-        let data = Data(key.utf8)
-        let status = SecItemUpdate(identity as CFDictionary, [kSecValueData as String: data] as CFDictionary)
-        if status == errSecItemNotFound {
-            var add = identity; add[kSecValueData as String] = data; add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            guard SecItemAdd(add as CFDictionary, nil) == errSecSuccess else { throw AppError("无法保存到 macOS 钥匙串") }
-        } else if status != errSecSuccess { throw AppError("无法更新 macOS 钥匙串") }
-    }
-    static func remove() throws {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: appID, kSecAttrAccount as String: account]
-        let status = SecItemDelete(query as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else { throw AppError("钥匙串密钥清理失败，请在“钥匙串访问”中删除 local.guanlan.stock") }
     }
 }

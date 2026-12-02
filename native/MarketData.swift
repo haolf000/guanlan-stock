@@ -3,6 +3,7 @@ import CoreFoundation
 
 final class MarketData {
     let session: URLSession
+    private let financialCache = FinancialCache()
     init() {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 15; config.timeoutIntervalForResource = 25
@@ -124,6 +125,32 @@ final class MarketData {
             return NewsItem(id: "news-" + id, title: Self.stripHTML(title), summary: String(Self.stripHTML(row["content"] as? String ?? "").prefix(1400)), publishedAt: row["date"] as? String ?? "", source: row["mediaName"] as? String ?? "财经新闻", url: "https://finance.eastmoney.com/a/\(id).html", kind: "news")
         }
     }
+    static func parseFinancials(_ root: [String: Any], symbol: String, now: Date = Date()) throws -> [FinancialReport] {
+        guard let result = root["result"] as? [String: Any], let rows = result["data"] as? [[String: Any]] else { throw AppError("财务指标暂不可用") }
+        let cutoff = chinaDate(now, "yyyy-MM-dd")
+        let reports = rows.compactMap { row -> FinancialReport? in
+            guard row["SECURITY_CODE"] as? String == String(symbol.suffix(6)), let rawDate = row["REPORT_DATE"] as? String, let rawPublished = row["NOTICE_DATE"] as? String else { return nil }
+            let date = String(rawDate.prefix(10)), published = String(rawPublished.prefix(10))
+            guard parseChina(date, "yyyy-MM-dd") != nil, parseChina(published, "yyyy-MM-dd") != nil, date <= cutoff, published <= cutoff else { return nil }
+            func value(_ field: String) -> Double? {
+                let n = (row[field] as? NSNumber)?.doubleValue ?? (row[field] as? String).flatMap(Double.init)
+                return n?.isFinite == true ? n : nil
+            }
+            guard value("TOTALOPERATEREVE") != nil || value("PARENTNETPROFIT") != nil else { return nil }
+            return FinancialReport(reportDate: date, publishedAt: published, periodName: row["REPORT_DATE_NAME"] as? String ?? date, revenue: value("TOTALOPERATEREVE"), revenueYoY: value("TOTALOPERATEREVETZ"), netProfit: value("PARENTNETPROFIT"), netProfitYoY: value("PARENTNETPROFITTZ"), deductedProfit: value("KCFJCXSYJLR"), operatingCashFlow: value("NETCASH_OPERATE_PK"), roe: value("ROEJQ"), grossMargin: value("XSMLL"), netMargin: value("XSJLL"), debtRatio: value("ZCFZL"), eps: value("EPSJB"), url: "https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis/Index?type=web&code=\(symbol.uppercased())")
+        }.sorted { $0.reportDate > $1.reportDate }
+        guard !reports.isEmpty else { throw AppError("暂无可核实的已披露财务指标") }
+        return reports
+    }
+    func financials(_ symbol: String) async throws -> [FinancialReport] {
+        if let cached = await financialCache.get(symbol) { return cached }
+        let marketCode = String(symbol.suffix(6)) + "." + symbol.prefix(2).uppercased()
+        var url = URLComponents(string: "https://datacenter.eastmoney.com/securities/api/data/v1/get")!
+        url.queryItems = [URLQueryItem(name: "reportName", value: "RPT_F10_FINANCE_MAINFINADATA"), URLQueryItem(name: "filter", value: "(SECUCODE=\"\(marketCode)\")"), URLQueryItem(name: "columns", value: "ALL"), URLQueryItem(name: "sortColumns", value: "REPORT_DATE"), URLQueryItem(name: "sortTypes", value: "-1"), URLQueryItem(name: "pageSize", value: "4"), URLQueryItem(name: "pageNumber", value: "1")]
+        let reports = try Self.parseFinancials(await object(url.url!.absoluteString), symbol: symbol)
+        await financialCache.set(symbol, reports: reports)
+        return reports
+    }
     static func stripHTML(_ text: String) -> String {
         text.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression).replacingOccurrences(of: "&nbsp;", with: " ").replacingOccurrences(of: "&amp;", with: "&").replacingOccurrences(of: "&quot;", with: "\"")
     }
@@ -137,8 +164,11 @@ final class MarketData {
         async let intradayResult = capture { try await self.intradayFlows(stock.symbol) }
         async let announcementResult = capture { try await self.announcements(stock.symbol) }
         async let newsResult = capture { try await self.news(stock.name) }
+        async let financialResult = capture { try await self.financials(stock.symbol) }
         switch await minutesResult { case .success(let value): detail.series = value.0; detail.seriesDate = value.1; status = value.2; case .failure: detail.issues.append("分时数据暂不可用") }
         switch await candlesResult { case .success(let value): detail.candles = value; case .failure: detail.issues.append("日线数据暂不可用") }
+        detail.technicals = TechnicalAnalysis.calculate(detail.candles)
+        switch await financialResult { case .success(let value): detail.financials = value; case .failure: detail.issues.append("基本面财务指标暂不可用，盈利与财务质量判断受限") }
         switch await flowsResult { case .success(let value): detail.flows = value; case .failure: detail.issues.append("日资金流历史暂不可用") }
         switch await intradayResult { case .success(let value): detail.intradayFlows = value; case .failure: detail.issues.append("分钟资金流暂不可用，仅显示可取得的日资金流") }
         if detail.flows.isEmpty && detail.intradayFlows.isEmpty { detail.issues.append("资金流数据缺失，资金相关判断暂停") }
@@ -150,6 +180,14 @@ final class MarketData {
         detail.rules = RuleEngine.analyze(stock: stock, detail: detail)
         return (detail, status)
     }
+}
+private actor FinancialCache {
+    private var values: [String: (Date, [FinancialReport])] = [:]
+    func get(_ symbol: String) -> [FinancialReport]? {
+        guard let entry = values[symbol], Date().timeIntervalSince(entry.0) >= 0, Date().timeIntervalSince(entry.0) < 1800 else { return nil }
+        return entry.1
+    }
+    func set(_ symbol: String, reports: [FinancialReport]) { values[symbol] = (Date(), reports) }
 }
 func capture<T>(_ operation: () async throws -> T) async -> Result<T, Error> {
     do { return .success(try await operation()) } catch { return .failure(error) }

@@ -11,6 +11,7 @@ final class AppController: NSObject, WKScriptMessageHandler, WKNavigationDelegat
     let storage: Storage
     var market = MarketData()
     var agent = ResearchAgent()
+    let credentials: CredentialCache
     var stocks: [Stock]
     var settings: Settings
     var quotes: [String: Quote] = [:]
@@ -38,6 +39,7 @@ final class AppController: NSObject, WKScriptMessageHandler, WKNavigationDelegat
 
     override init() {
         do { storage = try Storage() } catch { fatalError("本机数据库初始化失败：\(error.localizedDescription)") }
+        credentials = CredentialCache(store: DatabaseCredentialStore(storage: storage))
         stocks = storage.get("stocks", as: [Stock].self) ?? []
         settings = storage.get("settings", as: Settings.self) ?? Settings()
         alerts = storage.history("alert", as: AlertRecord.self)
@@ -95,7 +97,7 @@ final class AppController: NSObject, WKScriptMessageHandler, WKNavigationDelegat
         let indexes = ["sh000001", "sz399001", "sz399006"].compactMap { quotes[$0] }
         let status = Date().timeIntervalSince(lastProviderCheck) < 300 ? marketLabel(provider: providerStatus) : marketLabel()
         let summaries = analyses.map { record -> AnalysisRecord in var summary = record; summary.snapshot = nil; summary.position = nil; return summary }
-        return AppState(stocks: stocks, quotes: quotes, indexes: indexes, settings: settings, hasAPIKey: KeyStore.read() != nil, alerts: alerts, analyses: summaries, marketStatus: status, lastRefresh: lastRefresh, refreshing: refreshing, error: error, dataDirectory: storage.directory.path, loginEnabled: loginEnabled, notificationStatus: notificationStatus)
+        return AppState(stocks: stocks, quotes: quotes, indexes: indexes, settings: settings, hasAPIKey: credentials.hasKey, alerts: alerts, analyses: summaries, marketStatus: status, lastRefresh: lastRefresh, refreshing: refreshing, error: error, dataDirectory: storage.directory.path, loginEnabled: loginEnabled, notificationStatus: notificationStatus, keyStatus: credentials.status.rawValue, keyStorage: credentials.persistence)
     }
     func emit(_ name: String, _ payload: Any) {
         guard !wiping, let data = try? JSONSerialization.data(withJSONObject: ["name": name, "payload": payload], options: [.fragmentsAllowed]), let string = String(data: data, encoding: .utf8) else { return }
@@ -211,7 +213,7 @@ final class AppController: NSObject, WKScriptMessageHandler, WKNavigationDelegat
                 UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: record.id, content: content, trigger: nil))
             }
             broadcast()
-            if settings.autoAnalyze, isTrading, KeyStore.read() != nil, !analysisBusy.contains(stock.symbol) {
+            if settings.autoAnalyze, isTrading, credentials.hasKey, !analysisBusy.contains(stock.symbol) {
                 Task { do { _ = try await self.analyze(stock.symbol, automatic: true) } catch { self.emit("toast", ["message": "自动分析未完成：\(error.localizedDescription)", "kind": "error"]) } }
             }
         } catch { self.error = "提醒记录保存失败：\(error.localizedDescription)" }
@@ -241,10 +243,12 @@ final class AppController: NSObject, WKScriptMessageHandler, WKNavigationDelegat
             addAlert(stock: stock, key: "flow-sign", title: "当日资金净流向变化", message: String(format: "累计资金统计转为%@ %.2f 万元；%@。", current.main >= 0 ? "净流入" : "净流出", abs(current.main) / 10000, current.timestamp ?? current.date), kind: "flow")
         }
     }
-    func analyze(_ symbol: String, automatic: Bool = false) async throws -> AnalysisRecord {
+    func analyze(_ symbol: String, automatic: Bool = false, useRules: Bool = false) async throws -> AnalysisRecord {
         guard !wiping, let stock = stocks.first(where: { $0.symbol == symbol }) else { throw AppError("请先添加股票") }
         guard !analysisBusy.contains(symbol) else { throw AppError("这只股票正在研究中，请稍候") }
         analysisBusy.insert(symbol); defer { analysisBusy.remove(symbol) }
+        let modelKey = useRules ? nil : try credentials.keyForResearch()
+        if !useRules && modelKey == nil { throw AppError("请先在偏好设置配置模型 API 密钥；也可选择本机规则分析") }
         let epoch = generation
         emit("research", ["symbol": symbol, "status": "running", "step": "正在刷新证据"])
         defer { if epoch == generation, !wiping { emit("research", ["symbol": symbol, "status": "idle"]) } }
@@ -252,7 +256,7 @@ final class AppController: NSObject, WKScriptMessageHandler, WKNavigationDelegat
         let detail = try await loadDetail(symbol, force: true)
         guard epoch == generation, !wiping else { throw AppError("分析已取消") }
         let record: AnalysisRecord
-        if let key = KeyStore.read(), !key.isEmpty {
+        if let key = modelKey {
             modelRequests = modelRequests.filter { if let time = parseChina($0) { return Date().timeIntervalSince(time) < 3600 }; return false }
             guard modelRequests.count < (automatic ? 6 : 12) else { throw AppError("已达到每小时分析次数上限，稍后再试") }
             if automatic, let recent = analyses.first(where: { $0.symbol == symbol && $0.mode == "agent" }), let time = parseChina(recent.createdAt), Date().timeIntervalSince(time) < 600 { throw AppError("距上次分析不足 10 分钟，已合并本次触发") }
@@ -283,7 +287,7 @@ final class AppController: NSObject, WKScriptMessageHandler, WKNavigationDelegat
     func saveSettings(_ payload: [String: Any]) async throws {
         guard let data = try? JSONSerialization.data(withJSONObject: payload["settings"] ?? [String: Any]()), var next = try? JSONDecoder().decode(Settings.self, from: data), [5, 10, 15, 30, 60].contains(next.refreshSeconds), next.moveThreshold.isFinite, next.moveThreshold >= 0.5, next.moveThreshold <= 30, !next.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, next.model.count <= 100 else { throw AppError("设置格式无效") }
         _ = try ResearchAgent.endpoint(next.apiBase)
-        if let key = payload["apiKey"] as? String, !key.isEmpty { guard key.count <= 2000 else { throw AppError("密钥过长") }; try KeyStore.save(key.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        if let key = payload["apiKey"] as? String, !key.isEmpty { try credentials.save(key) }
         if next.notifications && !settings.notifications {
             let allowed = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
             if !allowed { next.notifications = false }
@@ -296,9 +300,10 @@ final class AppController: NSObject, WKScriptMessageHandler, WKNavigationDelegat
         wiping = true; generation += 1; timer?.invalidate(); timer = nil
         detailTasks.values.forEach { $0.cancel() }; detailTasks.removeAll()
         market.cancelAll(); agent.cancel()
+        credentials.invalidate()
         do {
             if #available(macOS 13.0, *), SMAppService.mainApp.status == .enabled || SMAppService.mainApp.status == .requiresApproval { try await SMAppService.mainApp.unregister() }
-            try KeyStore.remove()
+            try credentials.remove()
             UNUserNotificationCenter.current().removeAllPendingNotificationRequests()
             UNUserNotificationCenter.current().removeAllDeliveredNotifications()
             try storage.wipe()
@@ -349,19 +354,22 @@ final class AppController: NSObject, WKScriptMessageHandler, WKNavigationDelegat
             let stop = payload["stopLoss"] as? Double, target = payload["target"] as? Double
             guard [stop, target].compactMap({ $0 }).allSatisfy({ $0.isFinite && $0 > 0 && $0 < 1_000_000 }) else { throw AppError("风险价与关注价必须为有效正数") }
             if let stop, let target, stop >= target { throw AppError("风险价应低于关注价") }
-            var next = stocks; next[index].cost = cost; next[index].shares = shares; next[index].horizon = horizon; next[index].stopLoss = stop; next[index].target = target
+            let provided = payload["positionProvided"] as? Bool ?? true
+            guard provided || (shares == 0 && cost == 0) else { throw AppError("请填写持仓数量；确认空仓可填0，未录入请将成本与股数都留空") }
+            var next = stocks; next[index].cost = shares > 0 ? cost : 0; next[index].shares = shares; next[index].horizon = horizon; next[index].stopLoss = stop; next[index].target = target
+            next[index].positionConfirmedAt = provided ? chinaDate() : nil
             try storage.put("stocks", next); stocks = next
             if var detail = details[symbol] { detail.rules = RuleEngine.analyze(stock: next[index], detail: detail); details[symbol] = detail; emit("detail", jsonObject(detail)) }
             broadcast(); return jsonObject(state())
         case "getDetail": return jsonObject(try await loadDetail(payload["symbol"] as? String ?? "", force: payload["force"] as? Bool ?? false))
-        case "analyze": return jsonObject(try await analyze(payload["symbol"] as? String ?? ""))
+        case "analyze": return jsonObject(try await analyze(payload["symbol"] as? String ?? "", useRules: payload["mode"] as? String == "rules"))
         case "saveSettings": try await saveSettings(payload); return jsonObject(state())
-        case "deleteKey": try KeyStore.remove(); settings.autoAnalyze = false; try storage.put("settings", settings); broadcast(); return jsonObject(state())
+        case "deleteKey": try credentials.remove(); guard !wiping else { throw AppError("应用正在清理") }; settings.autoAnalyze = false; try storage.put("settings", settings); broadcast(); return jsonObject(state())
         case "setLogin":
             if #available(macOS 13.0, *) { if payload["enabled"] as? Bool == true { try SMAppService.mainApp.register() } else { try await SMAppService.mainApp.unregister() } }
             broadcast(); return jsonObject(state())
         case "openLink":
-            guard let value = payload["url"] as? String, let url = URL(string: value), url.scheme == "https", let host = url.host, ["data.eastmoney.com", "finance.eastmoney.com", "www.sse.com.cn", "www.szse.cn", "www.bse.cn"].contains(host), url.user == nil, url.password == nil else { throw AppError("只能打开已支持的数据来源链接") }
+            guard let value = payload["url"] as? String, let url = URL(string: value), url.scheme == "https", let host = url.host, ["data.eastmoney.com", "finance.eastmoney.com", "www.sse.com.cn", "www.szse.cn", "www.bse.cn", "emweb.securities.eastmoney.com"].contains(host), url.user == nil, url.password == nil else { throw AppError("只能打开已支持的数据来源链接") }
             NSWorkspace.shared.open(url); return true
         case "revealData": NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: storage.directory.path); return true
         case "cleanup":

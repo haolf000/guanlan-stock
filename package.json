@@ -1,7 +1,7 @@
 {
   "name": "guanlan-stock",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.2",
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1",
@@ -10,7 +10,8 @@
     "test": "bash scripts/test-native.sh",
     "test:ui": "node tests/ui.mjs",
     "test:webkit": "bash scripts/test-webkit.sh",
-    "test:live": "bash scripts/test-native.sh --probe"
+    "test:live": "bash scripts/test-native.sh --probe",
+    "test:research-live": "bash scripts/test-native.sh --probe-research"
   },
   "dependencies": {
     "lucide-react": "^0.468.0",

@@ -44,6 +44,20 @@ struct Stock: Codable, Identifiable {
     var horizon: String = "波段"
     var stopLoss: Double? = nil
     var target: Double? = nil
+    var positionConfirmedAt: String? = nil
+
+    var positionContext: PositionContext {
+        let status = shares > 0 ? "holding" : positionConfirmedAt == nil ? "unspecified" : "flat"
+        return PositionContext(status: status, researchMode: shares > 0 ? "holding_review" : "entry_review", source: "manual", shares: status == "unspecified" ? nil : shares, cost: shares > 0 ? cost : nil, confirmedAt: positionConfirmedAt)
+    }
+}
+struct PositionContext: Codable {
+    var status: String
+    var researchMode: String
+    var source: String
+    var shares: Int?
+    var cost: Double?
+    var confirmedAt: String?
 }
 struct Quote: Codable {
     var symbol: String
@@ -101,6 +115,51 @@ struct Advice: Codable {
     var risks: [String]
     var limitations: [String]
     var sourceIDs: [String]
+    var dimensions: [ResearchDimension]? = nil
+}
+struct FinancialReport: Codable {
+    var reportDate: String
+    var publishedAt: String
+    var periodName: String
+    var revenue: Double?
+    var revenueYoY: Double?
+    var netProfit: Double?
+    var netProfitYoY: Double?
+    var deductedProfit: Double?
+    var operatingCashFlow: Double?
+    var roe: Double?
+    var grossMargin: Double?
+    var netMargin: Double?
+    var debtRatio: Double?
+    var eps: Double?
+    var source: String = "东方财富 · 财务指标"
+    var url: String
+}
+struct TechnicalSnapshot: Codable {
+    var asOf: String
+    var bars: Int
+    var ma5: Double?
+    var ma10: Double?
+    var ma20: Double?
+    var ma60: Double?
+    var rsi14: Double?
+    var macd: Double?
+    var signal: Double?
+    var histogram: Double?
+    var support20: Double?
+    var resistance20: Double?
+    var priorAverageVolume20: Double?
+    var latestVolume: Double?
+    var note: String = "前复权日线。盘中成交量未完整，不可直接与历史全天成交量比较得出放量结论；历史支撑压力不是成交保证。"
+}
+struct ResearchDimension: Codable {
+    var id: String
+    var label: String
+    var status: String
+    var summary: String
+    var evidence: [String]
+    var limitations: [String]
+    var asOf: String?
 }
 struct StockDetail: Codable {
     var symbol: String
@@ -114,6 +173,8 @@ struct StockDetail: Codable {
     var issues: [String] = []
     var updatedAt: String = chinaDate()
     var rules: Advice?
+    var financials: [FinancialReport]? = nil
+    var technicals: TechnicalSnapshot? = nil
 }
 struct AgentStep: Codable {
     var tool: String
@@ -167,7 +228,9 @@ struct AppState: Codable {
     var dataDirectory: String
     var loginEnabled: Bool
     var notificationStatus: String
-    var version: String = "0.1.0"
+    var version: String = "0.2.2"
+    var keyStatus: String = "missing"
+    var keyStorage: String? = nil
 }
 func scheduledTrading(_ now: Date = Date()) -> Bool {
     var calendar = Calendar(identifier: .gregorian); calendar.timeZone = chinaZone
